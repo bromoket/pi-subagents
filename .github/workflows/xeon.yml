@@ -1,7 +1,6 @@
-# Linux CI on the Xeon's gha-public runner (see .github/RUNNERS.md).
-# Pull requests from this repository's own branches run here too. A pull request from a fork runs on
-# ubuntu-latest instead, so nobody else's code reaches the Xeon. macOS and Windows legs stay on GitHub's
-# runners in upstream's workflows until the Xeon's macOS and Windows runners take public jobs.
+# CI on the Xeon (see .github/RUNNERS.md): Linux jobs on the gha-public runner, Windows and macOS jobs in a
+# fresh VM per job. Pull requests from this repository's own branches run here too. A pull request from a fork
+# runs on GitHub's runners instead (the runs-on expressions), so nobody else's code reaches the Xeon.
 name: xeon
 
 on:
@@ -66,11 +65,103 @@ jobs:
         run: node --experimental-strip-types --import ./test/support/register-loader.mjs --test ${{ matrix.testArgs }} test/integration/*.test.ts
         timeout-minutes: 10
 
-  native-mcp-readiness:
-    name: native MCP readiness (xeon linux)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","xeon","public"]') || 'ubuntu-latest' }}
+  test-windows:
+    name: test (xeon windows, ${{ matrix.label }})
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","windows","x64","xeon","public"]') || 'windows-latest' }}
     timeout-minutes: 180  # includes waiting in the Xeon's one-job-at-a-time queue; steps keep tight limits
     if: ${{ !contains(inputs.ref || '', 'pull/') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-1
+            testArgs: --test-concurrency=2 --test-shard=1/2
+          - label: windows-2
+            testArgs: --test-concurrency=2 --test-shard=2/2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install devDependencies
+        run: npm ci --ignore-scripts
+        timeout-minutes: 10
+      - name: Unit tests
+        run: node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test ${{ matrix.testArgs }} test/unit/*.test.ts
+        timeout-minutes: 30
+      - name: Integration tests
+        env:
+          NODE_DISABLE_COMPILE_CACHE: '1'
+          PI_SUBAGENTS_TERMINAL_EVIDENCE_DIR: ${{ runner.temp }}/1906-terminal-evidence
+        run: node --experimental-strip-types --import ./test/support/register-loader.mjs --test ${{ matrix.testArgs }} test/integration/*.test.ts
+        timeout-minutes: 15
+
+  macos-regressions:
+    name: macOS regressions (xeon macos)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macos","x64","xeon","public"]') || 'macos-latest' }}
+    timeout-minutes: 180  # includes waiting in the Xeon's one-job-at-a-time queue; steps keep tight limits
+    if: ${{ !contains(inputs.ref || '', 'pull/') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+        timeout-minutes: 10
+      - name: Calendar local-time and scheduler regressions
+        run: node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test test/unit/calendar-schedule.test.ts test/unit/scheduled-runs.test.ts
+        timeout-minutes: 5
+      - name: Worktree cleanup and lock recovery regressions
+        run: node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test test/unit/worktree-cleanup-plan.test.ts test/unit/worktree-lock.test.ts test/unit/parallel-handoff.test.ts
+        timeout-minutes: 10
+      - name: Schedule claim contention regressions
+        run: node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test test/unit/schedule-claim-preservation.test.ts
+        timeout-minutes: 5
+
+  native-nested-wait:
+    name: native nested wait (xeon ${{ matrix.os }})
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('["self-hosted","{0}","x64","xeon","public"]', matrix.os)) || (matrix.os == 'linux' && 'ubuntu-latest' || format('{0}-latest', matrix.os)) }}
+    timeout-minutes: 180  # includes waiting in the Xeon's one-job-at-a-time queue; steps keep tight limits
+    if: ${{ !contains(inputs.ref || '', 'pull/') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos, windows]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+        timeout-minutes: 10
+      - name: Install native Pi SDK
+        run: npm install --prefix "${{ runner.temp }}/native-host" --no-package-lock --ignore-scripts @earendil-works/pi-coding-agent@1.2.0
+        timeout-minutes: 10
+      - name: Native nested result consumption
+        env:
+          PI_SUBAGENTS_NATIVE_PI_ROOT: ${{ runner.temp }}/native-host/node_modules/@earendil-works/pi-coding-agent
+          NODE_DISABLE_COMPILE_CACHE: '1'
+        run: node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --import ./test/support/native-peer-loader.mjs --test test/integration/nested-async-wait.test.ts
+        timeout-minutes: 10
+
+  native-mcp-readiness:
+    name: native MCP readiness (xeon ${{ matrix.os }})
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('["self-hosted","{0}","x64","xeon","public"]', matrix.os)) || (matrix.os == 'linux' && 'ubuntu-latest' || format('{0}-latest', matrix.os)) }}
+    timeout-minutes: 180  # includes waiting in the Xeon's one-job-at-a-time queue; steps keep tight limits
+    if: ${{ !contains(inputs.ref || '', 'pull/') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

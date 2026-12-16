@@ -1,0 +1,160 @@
+# Linux CI on the Xeon's gha-public runner (see .github/RUNNERS.md).
+# Pull requests from this repository's own branches run here too. A pull request from a fork runs on
+# ubuntu-latest instead, so nobody else's code reaches the Xeon. macOS and Windows legs stay on GitHub's
+# runners in upstream's workflows until the Xeon's macOS and Windows runners take public jobs.
+name: xeon
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of this repository to check (empty = the dispatched branch)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xeon-${{ github.event.pull_request.number || inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: test (xeon linux, ${{ matrix.label }})
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","xeon","public"]') || 'ubuntu-latest' }}
+    timeout-minutes: 180  # includes waiting in the Xeon's one-job-at-a-time queue; steps keep tight limits
+    if: ${{ !contains(inputs.ref || '', 'pull/') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ubuntu-1
+            testArgs: --test-shard=1/2
+            typecheck: true
+          - label: ubuntu-2
+            testArgs: --test-shard=2/2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install devDependencies
+        run: npm ci --ignore-scripts
+        timeout-minutes: 10
+      - name: Typecheck
+        if: matrix.typecheck
+        run: npm run typecheck
+        timeout-minutes: 10
+      - name: Lint
+        if: matrix.typecheck
+        run: npm run lint
+        timeout-minutes: 10
+      - name: Unit tests
+        run: node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test ${{ matrix.testArgs }} test/unit/*.test.ts
+        timeout-minutes: 20
+      - name: Integration tests
+        env:
+          NODE_DISABLE_COMPILE_CACHE: '1'
+          PI_SUBAGENTS_TERMINAL_EVIDENCE_DIR: ${{ runner.temp }}/1906-terminal-evidence
+        run: node --experimental-strip-types --import ./test/support/register-loader.mjs --test ${{ matrix.testArgs }} test/integration/*.test.ts
+        timeout-minutes: 10
+
+  native-mcp-readiness:
+    name: native MCP readiness (xeon linux)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","xeon","public"]') || 'ubuntu-latest' }}
+    timeout-minutes: 180  # includes waiting in the Xeon's one-job-at-a-time queue; steps keep tight limits
+    if: ${{ !contains(inputs.ref || '', 'pull/') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+        timeout-minutes: 10
+      - name: Install native Pi SDK
+        run: npm install --prefix "${{ runner.temp }}/native-host" --no-package-lock --ignore-scripts @earendil-works/pi-coding-agent@1.2.0
+        timeout-minutes: 10
+      - name: Native MCP connection readiness and cancellation
+        env:
+          PI_SUBAGENTS_NATIVE_PI_ROOT: ${{ runner.temp }}/native-host/node_modules/@earendil-works/pi-coding-agent
+          NODE_DISABLE_COMPILE_CACHE: '1'
+        run: node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --import ./test/support/native-peer-loader.mjs --test test/integration/builtin-mcp-readiness.test.ts
+        timeout-minutes: 10
+
+  bun-workflow-script:
+    name: WorkflowScript Bun parity (xeon linux)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","xeon","public"]') || 'ubuntu-latest' }}
+    timeout-minutes: 180  # includes waiting in the Xeon's one-job-at-a-time queue; steps keep tight limits
+    if: ${{ !contains(inputs.ref || '', 'pull/') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: latest
+      - name: Install devDependencies
+        run: npm ci --ignore-scripts
+        timeout-minutes: 10
+      - name: WorkflowScript Bun parity tests
+        run: bun test test/unit/scripted-workflow.test.ts --test-name-pattern "portable workflow parity|regex literals|template expressions|portable plain helper|nested plain helper|unawaited child launch|unawaited runs.all|directly returned runs.run|docs-style awaited|awaited native Promise|Promise.resolve|Promise.all|then chain|new Promise wrapper|string compilation|worker-realm value|rejects import|redefined locked global|stack-limit errors|built-in constructors"
+        timeout-minutes: 10
+
+  runner-loader-capability:
+    name: runner loader (xeon linux, Node ${{ matrix.node }}, ${{ matrix.loader }})
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","xeon","public"]') || 'ubuntu-latest' }}
+    timeout-minutes: 180  # includes waiting in the Xeon's one-job-at-a-time queue; steps keep tight limits
+    if: ${{ !contains(inputs.ref || '', 'pull/') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - node: 22.14.0
+            loader: jiti
+          - node: 22.19.0
+            loader: native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --ignore-scripts
+        timeout-minutes: 10
+      - run: node test/smoke/runner-loader-capability.mjs ${{ matrix.loader }}
+        timeout-minutes: 5
+
+  clean-install:
+    name: clean install, real Pi 1.2.0 (xeon linux)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","xeon","public"]') || 'ubuntu-latest' }}
+    timeout-minutes: 180  # includes waiting in the Xeon's one-job-at-a-time queue; steps keep tight limits
+    if: ${{ !contains(inputs.ref || '', 'pull/') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.19.0
+      - run: npm ci --ignore-scripts
+        timeout-minutes: 10
+      - name: Real Pi 1.2.0 background child smoke
+        run: node --experimental-strip-types test/smoke/clean-install.mjs "${{ runner.temp }}/clean-install-smoke-1.2.0" 1.2.0
+        timeout-minutes: 10
